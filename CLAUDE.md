@@ -12,7 +12,7 @@ This is a **CloudFormation template repository** that provides a template for cr
 - Rule sets are defined in a `Mappings` section, so port choices live in one place
 - Per-rule source parameters (CIDR or security group ID), with a check that only one is set
 - Security group name built from project, base name, environment, region, and an optional CI suffix
-- Automated semantic versioning and releases
+- CI deployment through a reusable workflow, with a changelog and GitHub release created on `main`
 - AWS OIDC authentication for CI/CD deployments
 
 ## Project Structure
@@ -20,58 +20,39 @@ This is a **CloudFormation template repository** that provides a template for cr
 ```text
 cloudformation/
 ├── template.yaml                  # EC2 security group template (the stack)
-├── parameters.json                # Parameter values for the stack
+├── parameters.json                # Parameter values used by CI
 └── stack-config.json              # Stack name, template file, and parameter file used by CI
 
-.github/workflows/
-├── ci.yaml                        # Validates and deploys the stack (manual trigger)
-├── release.yaml                   # Semantic release on push to main
-├── create-branch.yaml             # Auto-create feature branches from issues
-├── claude.yaml                    # Claude Code workflow
-├── claude-code-review.yaml        # Claude Code review workflow
-├── notify.yaml                    # Notifications
-└── setup-environments.yaml        # Creates the AWS environments (manual trigger)
+.github/
+├── CODEOWNERS
+├── dependabot.yaml
+├── ISSUE_TEMPLATE/                # Bug report and feature request templates
+├── PULL_REQUEST_TEMPLATE.md
+└── workflows/
+    ├── ci.yaml                    # Validates and deploys the stack, then changelog and release on main
+    ├── claude.yaml                # Claude Code workflow
+    ├── claude-code-review.yaml    # Claude Code review workflow
+    ├── create-branch.yaml         # Auto-create feature branches from issues
+    ├── notify.yaml                # Notifications
+    └── setup-environments.yaml    # Creates the AWS environments (manual trigger)
 
 .env/
-└── environments.yaml              # GitHub environments (ci, devl) and region (us-east-1)
-
-scripts/plugins/
-├── release.config.js              # Semantic-release configuration
-└── (other release plugins)        # Custom commit analysis, notes generation
+└── environments.yaml              # GitHub environments (ci, devl) and regions (us-east-1)
 
 .claude/
-├── .skills/                       # Project skills (CI workflow, contribution, package.json, README)
-├── settings.json                  # Claude Code workspace settings
-└── settings.local.json            # Local overrides
+└── .skills/                       # Project skills: GitHub CI workflow, contribution, package.json, README, SKILLS_INDEX.md
 
 .devcontainer/
-└── devcontainer.json              # Dev container setup (Node.js 20)
+└── devcontainer.json              # Dev container setup (Node.js 20, GitHub Copilot extension)
 
-package.json                       # Dependencies: semantic-release, commitizen
+CHANGELOG.md                       # Generated changelog
+CONTRIBUTING.md                    # Contribution guidelines
 README.md                          # Template documentation and usage examples
 ```
 
 ## Development Commands
 
-### Install dependencies
-
-```bash
-npm ci
-```
-
-### Trigger semantic release (usually automatic on main)
-
-```bash
-npm run release
-```
-
-### Commit with conventional commit format
-
-```bash
-npx cz commit
-```
-
-Select `feat`, `fix`, or `chore` type. Only `feat` and `fix` trigger releases.
+There is no `package.json` or npm tooling on this branch, so there are no npm scripts to run. Validate templates with the AWS CLI and `cfn-lint` (see Testing & Validation).
 
 ## Key Architecture Concepts
 
@@ -87,14 +68,16 @@ IngressRuleSets:
 ```
 
 - `"protocol,fromPort,toPort"` is the slot format. `"none"` marks an unused slot.
+- The traffic source is not stored in the mapping. It comes from the `RuleN` source parameters.
 - `None` is a rule set where every slot is `none`. Choose it to skip a rule.
 - Choosing a set for rule N only picks up slot N. To get several ports from one set, set several rules to that set.
+- Available sets: `None`, `WebServer`, `SSHOnly`, `AppTier`, `Dev`, `RDSMySQL`, `AuroraMySQL`, `AuroraPostgreSQL`, `RDSOracle`, `RDSSQLServer`, `RDSPostgreSQL`. The list is repeated in each `RuleNRuleSet` parameter's `AllowedValues`, so add a new set in all five places.
 
 ### Sources
 
 - Each rule has `RuleNSourceCidr` and `RuleNSourceSecurityGroupId`. Set one or the other, not both.
-- The `Rules` section asserts that not both are set.
-- The rule is created only if its slot is not `none`. The ingress resource for the source type that is set is created.
+- The `Rules` section asserts that not both are set. Leaving both empty is allowed, but then the rule is not created.
+- A rule is created only if its slot is not `none` and its source is set. The ingress resource for the source type that is set is created: `IngressRuleNCidr` for a CIDR, or `IngressRuleNSecurityGroup` for a security group.
 
 ### Security Group Naming
 
@@ -121,16 +104,27 @@ Example: `myproject-web-devl-us-east-1`
 **Parameters:**
 
 - `VpcId` (required): VPC for the security group
-- `ProjectName` (required): First part of the group name
+- `ProjectName` (required, default `cfn-nested`): First part of the group name
 - `Environment` (required): `devl`, `stag`, or `prod`
 - `SecurityGroupBaseName` (required): Middle part of the group name
 - `CiSuffix` (optional): Suffix for CI deployments
 - `SecurityGroupDescription` (optional): Generated from the stack name when blank
 - `RuleNRuleSet`, `RuleNSourceCidr`, `RuleNSourceSecurityGroupId` for N = 1–5
 
+**Parameter constraints:**
+
+- `ProjectName`: 1–40 characters, letters, numbers, and hyphens
+- `SecurityGroupBaseName`: 1–80 characters, letters, numbers, and hyphens
+- `CiSuffix`: up to 20 characters, letters, numbers, and hyphens, or blank
+- `SecurityGroupDescription`: up to 255 characters
+- `RuleNSourceCidr`: IPv4 CIDR such as `10.0.0.0/16`, or blank
+- `RuleNSourceSecurityGroupId`: `sg-` followed by 8–17 lowercase hex characters, or blank
+
+**Egress:** The group uses the default allow-all egress rule. The template defines no egress rules.
+
 **Outputs:**
 
-- `SecurityGroupId`: Exported as `{StackName}-SecurityGroupId`
+- `SecurityGroupId`: The security group ID. It is not exported.
 - `SecurityGroupName`: The generated group name
 
 **Metadata:** `AWS::CloudFormation::Interface` groups the parameters in this order: VPC, name and description, then each rule's rule set and sources.
@@ -151,29 +145,27 @@ Parameter values used by CI. Keep its keys in line with `template.yaml`.
 
 ### `.github/workflows/ci.yaml`
 
-**Triggered on:** Manual `workflow_dispatch` only. The push and pull request triggers are commented out.
+**Triggered on:**
+
+- Manual `workflow_dispatch`
+- Push to `main`, `feature/**`, or `bug/**` when `cloudformation/**` or `ci.yaml` changes
+- Pull request to `main` when `cloudformation/**` changes
 
 **Phases:**
 
 1. **Load config:** reads `cloudformation/stack-config.json`
 2. **CI build:** calls the reusable workflow `subhamay-bhattacharyya-gha/cfn-ci-build-reusable-wf` with the `ci` environment, the stack name, the template, and the parameter file
-3. **Changelog:** on `main`, generates the changelog
+3. **Changelog:** on `main`, generates `CHANGELOG.md` with git-cliff (`cliff.toml`) and commits it with `[skip ci]`
+4. **Release:** on `main`, runs `subhamay-bhattacharyya-gha/create-release-action`
 
 **Environment setup:**
 
 - Uses AWS OIDC for keyless authentication
 - Requires GitHub environment `ci` with OIDC trust configured
 
-### `.github/workflows/release.yaml`
+### Versioning
 
-**Triggered:** On push to main
-
-**Release rules:**
-
-- `feat:` → MINOR bump (0.1.0 → 0.2.0)
-- `fix:` → PATCH bump (0.1.0 → 0.1.1)
-- `BREAKING CHANGE:` → MAJOR bump (0.1.0 → 1.0.0)
-- Other commits → no release
+The semantic-release setup (`.github/workflows/release.yaml`, `package.json`, `.releaserc.json`, `scripts/plugins/`) has been removed from this branch. Version bumps are handled by `create-release-action` in `ci.yaml`. The former rules were `feat:` → MINOR, `fix:` → PATCH, and `BREAKING CHANGE:` → MAJOR.
 
 ## Testing & Validation
 
@@ -213,20 +205,14 @@ Run `cfn-lint` before a PR. It should report no errors or warnings.
 
 ## Conventional Commits & Release Flow
 
-This repo enforces conventional commits to drive semantic versioning:
+Use conventional commit messages. Commit types:
 
-```bash
-npx cz commit
-```
+- `feat: add support for X`: new feature
+- `fix: correct behavior of Y`: bug fix
+- `chore: update deps`: maintenance
+- `docs: clarify README`: documentation
 
-Commit types:
-
-- `feat: add support for X` → triggers MINOR release
-- `fix: correct behavior of Y` → triggers PATCH release
-- `chore: update deps` → no release
-- `docs: clarify README` → no release
-
-Only commits to `main` trigger releases. Feature branches use this format but releases happen on merge to main.
+Releases are created only by CI on commits to `main`. Feature branches use the same commit format, and releases happen on merge to main.
 
 ## When Modifying the Template
 
@@ -236,7 +222,7 @@ Only commits to `main` trigger releases. Feature branches use this format but re
 4. **Update the `Metadata` parameter groups** so new parameters appear in the console
 5. **Validate** with `aws cloudformation validate-template` and `cfn-lint`
 6. **Create a PR** with a conventional commit message (e.g., `feat: add rule set for Redis`)
-7. **Merge to main** → release workflow creates the version tag and GitHub release
+7. **Merge to main** → CI generates the changelog and creates the release
 
 ## Dev Container
 
